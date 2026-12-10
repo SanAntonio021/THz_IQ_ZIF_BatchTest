@@ -1,0 +1,27 @@
+# Build & release artifacts
+*.exe
+*.spec
+build/
+dist/
+release/
+
+# Runtime outputs & local instrument config
+Results/
+iq_b2b_lite_config.json
+iq_b2b_config.json
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# OS / editor noise & local backups
+*.bak
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
