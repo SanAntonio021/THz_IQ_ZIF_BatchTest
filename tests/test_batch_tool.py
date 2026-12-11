@@ -85,7 +85,7 @@ def window(app, tmp_path, monkeypatch):
     cfg.update(simulate=True, out_root=str(tmp_path / "runs"),
                lo_tx_scan=True, lo_tx_start=200.0, lo_tx_stop=216.0, lo_tx_step=16.0, lo_offset_mhz=160.0,
                if_expr="0.16,2",
-               zif_measure_mode="HIGH", p_if=-20,
+               zif_measure_mode="HIGH", p_if=-20, paths=["I-I"], measure_2xlo_leakage=False,
                acal_flist="", acal_fif=2.0, acal_plo=-8, acal_phi=-5,
                acal_floor=-11, acal_coarse=3, acal_fine=1, acal_margin=0, acal_iters=1,
                settle_lo=0, settle_if=0)
@@ -696,7 +696,7 @@ def test_headless_main_window_and_settings_render(window, app, tmp_path):
     app.processEvents()
     assert settings.grab().save(str(tmp_path / "settings.png"))
     assert settings.zif_measure_mode.currentData() == "HIGH"
-    assert not settings.measure_2xlo_leakage.isChecked()
+    assert not settings.measure_2xlo_leakage.isChecked()  # 夹具关闭了泄漏采集
     tabs = settings.findChild(QtWidgets.QTabWidget)
     tabs.setCurrentIndex(1)
     app.processEvents()
@@ -1490,6 +1490,7 @@ def test_headless_lo_widgets_toggle_labels_running_and_persistence(app, tmp_path
     cfg_file = tmp_path / "config.json"
     monkeypatch.setattr(G, "CFG_FILE", str(cfg_file))
     monkeypatch.setattr(G, "LEGACY_CFG", str(tmp_path / "legacy.json"))
+    monkeypatch.setitem(G.DEFAULTS, "zif_measure_mode", "SUM")
     for name in ("information", "warning", "critical"):
         monkeypatch.setattr(QtWidgets.QMessageBox, name, lambda *_a, **_k: QtWidgets.QMessageBox.Ok)
 

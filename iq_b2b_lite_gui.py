@@ -55,8 +55,8 @@ DEFAULTS = {
     "check_mult": True, "unlock_pmax": False,
     "sa_ip": "192.168.1.20", "sa_port": 5025, "sa_preset": "Keysight N90xx",
     "sa_fmin": 0.01, "sa_fmax": 50.0,
-    "sa_span_mhz": 2.0, "sa_rbw_khz": 10.0, "sa_vbw_khz": 0.0,
-    "sa_ref": 0.0, "sa_atten": 10, "sa_preamp": "默认", "sa_avg": 1,
+    "sa_span_mhz": 5.0, "sa_rbw_khz": 100.0, "sa_vbw_khz": 100.0,
+    "sa_ref": -20.0, "sa_atten": 10, "sa_preamp": "OFF", "sa_avg": 1,
     "sa_peak_mode": "PEAK", "noise_thr": -85.0, "simulate": False,
 
     "lo_fmin": 195.0, "lo_fmax": 225.0,
@@ -64,15 +64,15 @@ DEFAULTS = {
     "lo_tx_scan": False, "lo_tx_fixed": 200.0,
     "lo_tx_start": 200.0, "lo_tx_stop": 216.0, "lo_tx_step": 1.0,
     "lo_offset_mhz": 160.0, "lo_offset_max_mhz": 500.0, "lo_cfg_invalid": "",
-    "zif_measure_mode": "SUM", "measure_2xlo_leakage": False,
-    "if_expr": "0.03:0.5:10", "p_if": -10.0,
-    "paths": ["I-I"], "prompt_path": True,
+    "zif_measure_mode": "HIGH", "measure_2xlo_leakage": True,
+    "if_expr": "0.04, 0.1:0.1:2.5, 3, 4", "p_if": -15.0,
+    "paths": ["I-I", "Q-Q"], "prompt_path": True,
     "settle_lo": 0.2, "settle_if": 0.05, "rf_off_end": True,
     "out_root": os.path.join(APP_DIR, "Results"),
 
     "dut_id": "IQ_001", "auto_inc_dut": True, "dut_note": "",
     "opt_before_test": True,
-    "enable_limit": True, "max_loss_limit": 35.0,
+    "enable_limit": True, "max_loss_limit": 30.0,
 
     "drive_rows": [
         [195.0, -5.0, -5.0], [200.0, -5.0, -5.0], [205.0, -5.0, -5.0],
@@ -520,7 +520,7 @@ class SettingsDialog(QtWidgets.QDialog):
         c = self.cfg
 
         # 频点设置
-        g1 = QtWidgets.QGroupBox("背靠背零中频测试频点（默认 195–225 GHz / 中频 30 MHz–10 GHz）")
+        g1 = QtWidgets.QGroupBox("背靠背零中频测试频点")
         f1 = QtWidgets.QFormLayout(g1)
         self.lo_fmin = dspin(50, 500, c["lo_fmin"], 2, 1, "GHz")
         self.lo_fmax = dspin(50, 500, c["lo_fmax"], 2, 1, "GHz")
