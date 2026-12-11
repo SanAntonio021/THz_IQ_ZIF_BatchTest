@@ -70,13 +70,13 @@ DEFAULTS = {
     "settle_lo": 0.2, "settle_if": 0.05, "rf_off_end": True,
     "out_root": os.path.join(APP_DIR, "Results"),
 
-    "dut_id": "IQ_001", "auto_inc_dut": True, "dut_note": "",
-    "opt_before_test": True,
+    "dut_id": "P1_200", "auto_inc_dut": False, "dut_note": "",
+    "opt_before_test": False,
     "enable_limit": True, "max_loss_limit": 30.0,
 
     "drive_rows": [
-        [195.0, -5.0, -5.0], [200.0, -5.0, -5.0], [205.0, -5.0, -5.0],
-        [210.0, -5.0, -5.0], [215.0, -3.0, -4.0], [220.0, 0.0, 0.0], [225.0, 1.0, 1.0],
+        # 信号源固定 +3 dBm 送入 ×8 倍频器即饱和驱动，正式测试不做驱动优化
+        [195.0, 3.0, 3.0], [225.0, 3.0, 3.0],
     ],
     "loss_in_file": "", "loss_out_file": "",
 
