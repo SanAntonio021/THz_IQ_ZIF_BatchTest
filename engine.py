@@ -1,5 +1,6 @@
 """测试引擎：灵活频率规划、驱动功率表、多模式背靠背 IQ 扫描、功率/P1dB 扫描、LO 驱动自动标定与统计。"""
 import csv
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import wraps
 from contextlib import ExitStack
@@ -12,6 +13,7 @@ import time
 import numpy as np
 
 PATHS = ["I-I", "I-Q", "Q-I", "Q-Q"]
+LO_MAX_PAIRS = 2000
 
 
 # --------------------------------------------------------------------------- 表格/插值
@@ -84,6 +86,39 @@ class FixedDrive:
         return self.p_rx
 
 
+def merge_drive_rows(old_rows, new_rows, target) -> list[tuple[float, float, float, float]]:
+    """分别合并收发频率轴，优化端的新采样在 1e-6 GHz 容差内替换旧采样。"""
+    if target not in ("BOTH", "TX_ONLY", "RX_ONLY"):
+        raise ValueError("驱动优化对象无效")
+    try:
+        old_rows = [tuple(float(value) for value in row) for row in old_rows]
+        new_rows = [tuple(float(value) for value in row) for row in new_rows]
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("驱动表频率和功率必须为有限数值") from None
+    if any(len(row) != 4 or not all(math.isfinite(value) for value in row)
+           for row in old_rows + new_rows):
+        raise ValueError("驱动表每行须包含发端频率、发端功率、收端频率、收端功率四个有限数值")
+
+    def merge_axis(column, optimized):
+        points = {row[column]: row[column + 1] for row in old_rows}
+        updates = {row[column]: row[column + 1] for row in new_rows} if optimized or not old_rows else {}
+        frequencies = sorted(updates)
+        for frequency in list(points):
+            left = bisect_left(frequencies, frequency - 1e-6)
+            right = bisect_right(frequencies, frequency + 1e-6)
+            if left < right:
+                del points[frequency]
+        points.update(updates)
+        return sorted(points.items())
+
+    tx_points = merge_axis(0, target in ("BOTH", "TX_ONLY"))
+    rx_points = merge_axis(2, target in ("BOTH", "RX_ONLY"))
+    # 两轴分别插值，行内配对不参与计算。重复较短轴末点以保留全部原始采样。
+    return [(*tx_points[min(index, len(tx_points) - 1)],
+             *rx_points[min(index, len(rx_points) - 1)])
+            for index in range(max(len(tx_points), len(rx_points)))]
+
+
 # --------------------------------------------------------------------------- 频率规划
 def frange(start, stop, step):
     if step <= 0:
@@ -99,6 +134,77 @@ def frange(start, stop, step):
     if vals[-1] < stop - 1e-9:
         vals.append(round(float(stop), 9))
     return vals
+
+
+def lo_scan_count(start, stop, step) -> int:
+    """按 frange 的舍入及 1e-9 容差计算升序扫描点数，不展开频点。"""
+    try:
+        start, stop, step = float(start), float(stop), float(step)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("本振扫描起点、终点和步进必须为有限数值") from None
+    if not all(math.isfinite(value) for value in (start, stop, step)):
+        raise ValueError("本振扫描起点、终点和步进必须为有限数值")
+    if start > stop:
+        raise ValueError("本振扫描起点不能大于终点")
+    if step <= 0:
+        raise ValueError("本振扫描步进必须大于 0")
+    intervals = (stop - start) / step
+    if not math.isfinite(intervals):
+        raise ValueError("本振扫描范围或步进超出可计算范围")
+    count = int(math.floor(intervals + 1e-9)) + 1
+    last = round(start + (count - 1) * step, 9)
+    return count + int(last < stop - 1e-9)
+
+
+def build_lo_pairs(spec) -> list[tuple[float, float]]:
+    """生成固定频差的本振计划，并校验组数、频差及工作频率范围。"""
+    def number(key, label, default):
+        try:
+            value = float(spec.get(key, default))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{label}必须为有限数值") from None
+        if not math.isfinite(value):
+            raise ValueError(f"{label}必须为有限数值")
+        return value
+
+    offset = number("lo_offset_mhz", "本振频差", 160.0)
+    offset_max = number("lo_offset_max_mhz", "最大频差", 500.0)
+    span = number("sa_span_mhz", "频谱仪 Span", 2.0)
+    fmin = number("lo_fmin", "工作频率下限", 195.0)
+    fmax = number("lo_fmax", "工作频率上限", 225.0)
+    if fmin > fmax:
+        raise ValueError("工作频率下限不能大于上限")
+    if offset_max <= 0 or span <= 0:
+        raise ValueError("最大频差和频谱仪 Span 必须大于 0")
+    if offset == 0:
+        raise ValueError("本振频差不能为 0")
+    if abs(offset) < span:
+        raise ValueError(f"本振频差绝对值不能小于频谱仪 Span（{span:g} MHz）")
+    if abs(offset) > offset_max:
+        raise ValueError(f"本振频差绝对值不能大于最大频差（{offset_max:g} MHz）")
+
+    if spec.get("lo_tx_scan", False):
+        start = number("lo_tx_start", "本振扫描起点", 200.0)
+        stop = number("lo_tx_stop", "本振扫描终点", 216.0)
+        step = number("lo_tx_step", "本振扫描步进", 1.0)
+        count = lo_scan_count(start, stop, step)
+        if count > LO_MAX_PAIRS:
+            raise ValueError(f"本振计划共 {count} 组，不能超过 {LO_MAX_PAIRS} 组")
+        tx_points = frange(start, stop, step)
+        if len(tx_points) != count:
+            raise ValueError(f"本振扫描预计 {count} 组，实际生成 {len(tx_points)} 组，请检查扫描设置")
+    else:
+        tx_points = [number("lo_tx_fixed", "发端本振频率", 200.0)]
+
+    pairs = []
+    for index, f_tx in enumerate(tx_points, 1):
+        f_rx = f_tx + offset / 1000.0
+        for label, frequency in (("发端", f_tx), ("收端", f_rx)):
+            if not fmin <= frequency <= fmax:
+                raise ValueError(f"第 {index} 组{label}本振 {frequency:.12g} GHz 超出工作频率范围"
+                                 f"（{fmin:g}～{fmax:g} GHz）")
+        pairs.append((f_tx, f_rx))
+    return pairs
 
 
 _FULLWIDTH = str.maketrans({
@@ -661,8 +767,11 @@ class TestEngine:
         else:
             if_list = cfg["if_list"]
             if cfg.get("do_zif"):
-                for f in cfg["zif_list"]:
-                    steps.append(SweepStep("ZIF", "ZIF", f, zif_rx(f, dz, cfg),
+                pairs = cfg.get("zif_pairs")
+                if pairs is None:
+                    pairs = [(f, zif_rx(f, dz, cfg)) for f in cfg["zif_list"]]
+                for f_tx, f_rx in pairs:
+                    steps.append(SweepStep("ZIF", "ZIF", f_tx, f_rx,
                                            if_list, cfg["p_if"], cfg["sideband"], cfg["measure_image"]))
             if cfg.get("do_het"):
                 for a, b in cfg["het_pairs"]:
@@ -798,8 +907,7 @@ class TestEngine:
         for source, role in ((self.tx, "TX_ONLY"), (self.rx, "RX_ONLY")):
             if source is not None and target in ("BOTH", role) and cc["p_hi"] > source.clamp(cc["p_hi"]) + 1e-9:
                 raise ValueError("优化结束功率超过信号源实际钳位上限")
-        for frequency in f_list:
-            rx_frequency = zif_rx(frequency, cfg.get("zif_offset_ghz", 0.0), cfg)
+        for frequency, rx_frequency in cal_pairs(f_list, cfg):
             for f in (frequency, rx_frequency):
                 if not math.isfinite(f) or not cfg["lo_fmin"] <= f <= cfg["lo_fmax"]:
                     raise ValueError("优化本振超出工作频率范围")
@@ -1189,15 +1297,14 @@ class TestEngine:
         """cc: dict(p_lo, p_hi, floor, coarse, fine, knee, margin, iters, target='BOTH'|'TX_ONLY'|'RX_ONLY')。"""
         self.validate_calibration(cfg, f_list, f_if, cc)
         self.prepare(cfg)
-        dz = cfg.get("zif_offset_ghz", 0.0)
         target = cc.get("target", "BOTH")
         drive = cfg["drive"]
         results = {}
-        n = len(f_list)
+        pairs = cal_pairs(f_list, cfg)
+        n = len(pairs)
         try:
-            for k, f in enumerate(f_list):
+            for k, (f, fr) in enumerate(pairs):
                 self._check()
-                fr = zif_rx(f, dz, cfg)
                 p_tx = self.tx.clamp(cc["p_hi"] if target in ("BOTH", "TX_ONLY") else drive.tx_power(f))
                 p_rx = self.rx.clamp(cc["p_hi"] if target in ("BOTH", "RX_ONLY") else drive.rx_power(fr))
                 self.set_los(f, fr, p_tx, p_rx)
@@ -1250,7 +1357,17 @@ def E_desc(lo, hi, step):
 
 
 def zif_rx(f, dz, cfg):
-    """零中频收端本振：f+δ；若超出 IQ 工作上限则用 f−δ。"""
-    if dz and f + dz > cfg.get("lo_fmax", 1e9) + 1e-9:
-        return f - dz
+    """零中频收端本振：f+δ。不自动改用 f−δ，越界由计划校验拦截。"""
     return f + dz
+
+
+def cal_pairs(f_list, cfg) -> list[tuple[float, float]]:
+    """驱动优化频点：频率对原样使用，单个发端频率按 f+δ 推算收端。"""
+    out = []
+    for item in f_list:
+        if isinstance(item, (tuple, list)):
+            out.append((float(item[0]), float(item[1])))
+            continue
+        f = float(item)
+        out.append((f, f + cfg.get("zif_offset_ghz", 0.0)))
+    return out

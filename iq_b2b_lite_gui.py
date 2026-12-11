@@ -60,7 +60,10 @@ DEFAULTS = {
     "sa_peak_mode": "PEAK", "noise_thr": -85.0, "simulate": False,
 
     "lo_fmin": 195.0, "lo_fmax": 225.0,
-    "zif_list": "195:5:225", "zif_offset_mhz": 5.0, "plot_zif_tones": False,
+    "plot_zif_tones": False,
+    "lo_tx_scan": False, "lo_tx_fixed": 200.0,
+    "lo_tx_start": 200.0, "lo_tx_stop": 216.0, "lo_tx_step": 1.0,
+    "lo_offset_mhz": 160.0, "lo_offset_max_mhz": 500.0, "lo_cfg_invalid": "",
     "zif_measure_mode": "SUM", "measure_2xlo_leakage": False,
     "if_expr": "0.03:0.5:10", "p_if": -10.0,
     "paths": ["I-I"], "prompt_path": True,
@@ -77,7 +80,7 @@ DEFAULTS = {
     ],
     "loss_in_file": "", "loss_out_file": "",
 
-    "acal_target": "BOTH", "acal_flist": "195:5:225", "acal_fif": 2.0,
+    "acal_target": "BOTH", "acal_flist": "", "acal_fif": 2.0,
     "acal_plo": -10.0, "acal_phi": 3.0, "acal_floor": -16.0,
     "acal_coarse": 1.0, "acal_fine": 0.2, "acal_knee": 0.5, "acal_margin": 0.5, "acal_iters": 2,
 }
@@ -96,6 +99,160 @@ def increment_dut_id(dut_id):
 
 def sanitize_filename(name):
     return re.sub(r'[\\/:*?"<>|\s]+', "_", (name or "DUT").strip()) or "DUT"
+
+
+def _fmt_ghz(x):
+    return f"{round(float(x), 9):.9f}".rstrip("0").rstrip(".") or "0"
+
+
+def _fmt_offset_mhz(x):
+    v = round(float(x), 6)
+    s = f"{abs(v):.6f}".rstrip("0").rstrip(".") or "0"
+    return f"+{s}" if v > 0 else (f"-{s}" if v < 0 else "0")
+
+
+def cal_tx_freqs(c, pairs=None):
+    """驱动优化发端频率列表 (GHz)；留空时沿用本次测试的全部发端点。"""
+    text = str(c.get("acal_flist", "")).strip()
+    if not text:
+        lo_pts = pairs if pairs is not None else E.build_lo_pairs(c)
+        return [f_tx for f_tx, _f_rx in lo_pts]
+    pts = E.parse_list(text, dedup=True)
+    if not pts:
+        raise ValueError("驱动优化频点为空")
+    if any(not np.isfinite(f) for f in pts):
+        raise ValueError("驱动优化频点必须为有限数值")
+    return pts
+
+
+def _parse_legacy_zif_list(raw):
+    """将原发布版 zif_list 解析为固定单点或升序等步进扫描。"""
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("zif_list 为空")
+    tokens = E._tokens(text, (":", "~", "/"))
+    if not tokens:
+        raise ValueError("zif_list 为空")
+    if len(tokens) > 1 and any(ch in tok for tok in tokens for ch in (":", "~", "/")):
+        raise ValueError("多段表达式不能自动转换为单一等步进扫描")
+    if len(tokens) == 1 and ":" in tokens[0]:
+        parts = tokens[0].split(":")
+        if len(parts) != 3:
+            raise ValueError(f"无法解析 “{text}”")
+        try:
+            start, step, stop = (float(x) for x in parts)
+        except ValueError:
+            raise ValueError(f"无法解析 “{text}”") from None
+        count = E.lo_scan_count(start, stop, step)
+        if count > E.LO_MAX_PAIRS:
+            raise ValueError(f"共 {count} 组，超过上限 {E.LO_MAX_PAIRS}")
+        if count == 1:
+            return False, round(start, 9), None, None, None
+        return True, None, round(start, 9), round(stop, 9), round(step, 9)
+    if len(tokens) == 1 and "~" in tokens[0] and "/" in tokens[0]:
+        span_part, n_part = tokens[0].split("/", 1)
+        a_s, b_s = span_part.split("~", 1)
+        try:
+            start, stop, n = float(a_s), float(b_s), int(n_part)
+        except ValueError:
+            raise ValueError(f"无法解析 “{text}”") from None
+        if not (np.isfinite(start) and np.isfinite(stop)) or n < 1 or start > stop:
+            raise ValueError(f"范围或点数无效 “{text}”")
+        if n > E.LO_MAX_PAIRS:
+            raise ValueError(f"共 {n} 组，超过上限 {E.LO_MAX_PAIRS}")
+        if n == 1 or start == stop:
+            return False, round(start, 9), None, None, None
+        step = round((stop - start) / (n - 1), 9)
+        if E.lo_scan_count(start, stop, step) != n:
+            raise ValueError(f"无法精确转换为等步进扫描 “{text}”")
+        return True, None, round(start, 9), round(stop, 9), step
+    pts = E.parse_list(text, dedup=True)
+    if not pts:
+        raise ValueError("zif_list 为空")
+    if any(not np.isfinite(f) for f in pts):
+        raise ValueError("含非有限数值")
+    if len(pts) > E.LO_MAX_PAIRS:
+        raise ValueError(f"共 {len(pts)} 组，超过上限 {E.LO_MAX_PAIRS}")
+    if len(pts) == 1:
+        return False, pts[0], None, None, None
+    diffs = [pts[i + 1] - pts[i] for i in range(len(pts) - 1)]
+    if any(d <= 0 for d in diffs):
+        raise ValueError("非升序列表，无法转换为扫描")
+    step = round(diffs[0], 9)
+    if any(abs(d - step) > 1e-6 for d in diffs):
+        raise ValueError("非等步进列表，无法转换为等步进扫描")
+    if E.lo_scan_count(pts[0], pts[-1], step) != len(pts):
+        raise ValueError("无法精确转换为等步进扫描")
+    gen = E.frange(pts[0], pts[-1], step)
+    if any(abs(a - b) > 1e-6 for a, b in zip(gen, pts)):
+        raise ValueError("无法精确转换为等步进扫描")
+    return True, None, pts[0], pts[-1], step
+
+
+def migrate_lo_cfg(c, loaded):
+    """载入时将旧配置迁移为发端固定/扫描 + 固定频差；失败时保留旧字段并记录 lo_cfg_invalid。"""
+    existing_invalid = str(loaded.get("lo_cfg_invalid", "")).strip()
+    if existing_invalid:
+        c["lo_cfg_invalid"] = existing_invalid
+        return c
+
+    has_pairs = "zif_pairs" in loaded
+    has_legacy = "zif_list" in loaded or "zif_offset_mhz" in loaded
+    if not has_pairs and not has_legacy:
+        c["lo_cfg_invalid"] = ""
+        return c
+
+    if has_pairs:
+        c["lo_cfg_invalid"] = (
+            f"旧配置含未发布的本振频率对（zif_pairs: {loaded.get('zif_pairs', '')}），请在本振区域重新设置"
+        )
+        return c
+
+    raw_list = loaded.get("zif_list", "")
+    raw_off = loaded.get("zif_offset_mhz", None)
+    try:
+        if "zif_list" not in loaded:
+            raise ValueError("缺少 zif_list")
+        if raw_off is None:
+            raise ValueError("缺少 zif_offset_mhz")
+        try:
+            offset_mhz = float(raw_off)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"原频差 {raw_off!r} 无效") from None
+        if not np.isfinite(offset_mhz):
+            raise ValueError(f"原频差 {raw_off!r} 非有限数值")
+        try:
+            span_mhz = float(c.get("sa_span_mhz", DEFAULTS["sa_span_mhz"]))
+            offset_max_mhz = float(c.get("lo_offset_max_mhz", DEFAULTS["lo_offset_max_mhz"]))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("频谱仪 Span 或最大频差配置无效") from None
+        if not (np.isfinite(span_mhz) and span_mhz > 0 and np.isfinite(offset_max_mhz) and offset_max_mhz > 0):
+            raise ValueError("频谱仪 Span 或最大频差配置无效")
+        if offset_mhz == 0:
+            raise ValueError("原频差为 0，不能迁移")
+        if abs(offset_mhz) < span_mhz:
+            raise ValueError(f"原频差绝对值 {abs(offset_mhz):g} MHz 小于频谱仪 Span（{span_mhz:g} MHz）")
+        if abs(offset_mhz) > offset_max_mhz:
+            raise ValueError(f"原频差绝对值 {abs(offset_mhz):g} MHz 大于最大频差（{offset_max_mhz:g} MHz）")
+
+        is_scan, fixed, start, stop, step = _parse_legacy_zif_list(raw_list)
+    except ValueError as exc:
+        c["lo_cfg_invalid"] = f"旧配置迁移失败（zif_list: {raw_list}）：{exc}，请在本振区域重新设置"
+        return c
+
+    c["lo_tx_scan"] = is_scan
+    if is_scan:
+        c["lo_tx_start"] = start
+        c["lo_tx_stop"] = stop
+        c["lo_tx_step"] = step
+    else:
+        c["lo_tx_fixed"] = fixed
+    c["lo_offset_mhz"] = offset_mhz
+    c["lo_cfg_invalid"] = ""
+    c.pop("zif_list", None)
+    c.pop("zif_offset_mhz", None)
+    c.pop("zif_pairs", None)
+    return c
 
 
 def create_result_dir(root, prefix):
@@ -369,10 +526,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.lo_fmax = dspin(50, 500, c["lo_fmax"], 2, 1, "GHz")
         hr = QtWidgets.QHBoxLayout()
         hr.addWidget(self.lo_fmin); hr.addWidget(QtWidgets.QLabel("–")); hr.addWidget(self.lo_fmax)
-        self.zif_list = QtWidgets.QLineEdit(c["zif_list"])
-        self.zif_list.setToolTip("支持 起:步进:止 或逗号列表，例如 195:5:225 或 195:2:225 或 195,205,215,225")
-        self.zif_off = dspin(-500, 500, c["zif_offset_mhz"], 3, 1, "MHz")
-        self.zif_off.setToolTip("收端本振 = 发端本振 + δ，超过工作上限时使用 f_TX − δ。")
+        self.lo_offset_max = dspin(0.001, 100000, c["lo_offset_max_mhz"], 3, 10, "MHz")
+        self.lo_offset_max.setToolTip("主界面“频差（收端 − 发端）”绝对值的上限，防止误填成外差。")
         self.zif_measure_mode = QtWidgets.QComboBox()
         self.zif_measure_mode.addItem("双音功率和（ZIF_SUM）", "SUM")
         self.zif_measure_mode.addItem("仅测高输出频点 f_IF + |δ|", "HIGH")
@@ -399,8 +554,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.rf_off_end.setChecked(c["rf_off_end"])
 
         f1.addRow("工作频率范围", hr)
-        f1.addRow("本振扫描频点 (GHz)", self.zif_list)
-        f1.addRow("零中频偏移 δ", self.zif_off)
+        f1.addRow("最大频差", self.lo_offset_max)
         f1.addRow("零中频测量方式", self.zif_measure_mode)
         f1.addRow(self.measure_2xlo_leakage)
         f1.addRow("中频扫描频点 (GHz)", self.if_expr)
@@ -419,6 +573,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self.acal_target.addItems(["BOTH (TX+RX 交替优化)", "TX_ONLY (仅优化发端)", "RX_ONLY (仅优化收端)"])
         self.acal_target.setCurrentIndex({"BOTH": 0, "TX_ONLY": 1, "RX_ONLY": 2}.get(c.get("acal_target", "BOTH"), 0))
         self.acal_flist = QtWidgets.QLineEdit(c["acal_flist"])
+        self.acal_flist.setPlaceholderText("留空 = 沿用本次测试的发端频率")
+        self.acal_flist.setToolTip("填发端本振频率 (GHz)，收端按主界面频差自动推算。支持逗号分隔、"
+                                   "起:步进:止、起~止/点数，例如 200, 208, 216 或 200:4:216；留空则沿用本次测试的全部发端点。")
         self.acal_fif = dspin(0.03, 18, c["acal_fif"], 3, 0.5, "GHz")
         self.acal_plo = dspin(-30, 20, c["acal_plo"], 1, 1, "dBm")
         self.acal_phi = dspin(-30, 20, c["acal_phi"], 1, 0.5, "dBm")
@@ -431,7 +588,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.acal_iters.setRange(1, 5)
         self.acal_iters.setValue(int(c["acal_iters"]))
         f2.addRow("优化对象", self.acal_target)
-        f2.addRow("优化频点 (GHz)", self.acal_flist)
+        f2.addRow("优化发端频率 (GHz)", self.acal_flist)
         f2.addRow("优化中频", self.acal_fif)
         for title, items in (
             ("功率范围", (("起", self.acal_plo), ("止", self.acal_phi), ("最低", self.acal_floor))),
@@ -654,11 +811,17 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _save_and_accept(self):
         try:
-            lo_pts = E.parse_list(self.zif_list.text(), dedup=True)
+            if self.lo_fmin.value() > self.lo_fmax.value():
+                raise ValueError("工作频率下限不能大于上限")
+            if self.acal_flist.text().strip():
+                cal_pts = E.parse_list(self.acal_flist.text(), dedup=True)
+                if not cal_pts:
+                    raise ValueError("优化发端频率不能为空")
+                if any(not np.isfinite(f) for f in cal_pts):
+                    raise ValueError("优化发端频率必须为有限数值")
             if_pts = E.parse_list(self.if_expr.text(), dedup=True)
-            cal_pts = E.parse_list(self.acal_flist.text(), dedup=True)
-            if not lo_pts or not if_pts or not cal_pts:
-                raise ValueError("本振/中频/优化频点均不能为空")
+            if not if_pts:
+                raise ValueError("中频频点不能为空")
             if self.p_if.value() > self.pmax["if"].value():
                 raise ValueError("中频输入功率超过了中频源功率上限")
             endpoints = [(self.ip[k].text().strip(), self.sg_port[k].value()) for k in ("tx", "rx", "if")]
@@ -673,9 +836,6 @@ class SettingsDialog(QtWidgets.QDialog):
             target_limits = [self.pmax[k].value() for k in ("tx", "rx") if target == "BOTH" or target == k.upper() + "_ONLY"]
             if target_limits and self.acal_phi.value() > min(target_limits):
                 raise ValueError("驱动优化结束功率超过所选信号源的功率上限")
-            dz = abs(self.zif_off.value())
-            if 0 < dz < self.sa_span.value():
-                raise ValueError(f"零中频偏移 δ={dz:g} MHz 应 ≥ 频谱仪 Span {self.sa_span.value():g} MHz")
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "参数有误", str(e))
             return
@@ -700,7 +860,7 @@ class SettingsDialog(QtWidgets.QDialog):
             sa_peak_mode="FIXED" if self.sa_peak_mode.currentIndex() == 1 else "PEAK",
             noise_thr=self.noise_thr.value(), simulate=self.sim.isChecked(),
             lo_fmin=self.lo_fmin.value(), lo_fmax=self.lo_fmax.value(),
-            zif_list=self.zif_list.text().strip(), zif_offset_mhz=self.zif_off.value(),
+            lo_offset_max_mhz=self.lo_offset_max.value(),
             zif_measure_mode=self.zif_measure_mode.currentData(),
             measure_2xlo_leakage=self.measure_2xlo_leakage.isChecked(),
             if_expr=self.if_expr.text().strip(), p_if=self.p_if.value(),
@@ -763,9 +923,11 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         self.loss_out = E.InterpTable()
         self.out_dir = None
         self._current_dut_meta = {}
+        self._lo_edited = False
 
         self._build_ui()
         self._load_losses()
+        self._refresh_lo_status()
         self._refresh_inst_summary()
         self._refresh_drive_summary()
         self._load_batch_history()
@@ -776,7 +938,9 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         if os.path.exists(CFG_FILE):
             try:
                 with open(CFG_FILE, encoding="utf-8") as fh:
-                    c.update(json.load(fh))
+                    loaded = json.load(fh)
+                c.update(loaded)
+                migrate_lo_cfg(c, loaded)
             except Exception:
                 pass
         elif os.path.exists(LEGACY_CFG):
@@ -903,6 +1067,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
             self.path_cb[p] = cb
             ch_row.addWidget(cb)
         v2.addLayout(ch_row)
+        v2.addWidget(self._build_lo_box())
 
         line = QtWidgets.QFrame()
         line.setFrameShape(QtWidgets.QFrame.HLine)
@@ -990,6 +1155,100 @@ class LiteMainWindow(QtWidgets.QMainWindow):
 
         self._set_running(False)
         return panel
+
+    def _build_lo_box(self):
+        """本振设置：左栏发端（固定 / 扫描），右栏收端（相对发端的频差）。"""
+        c = self.cfg
+        box = QtWidgets.QFrame()
+        box.setObjectName("loBox")
+        box.setStyleSheet("#loBox { border:1px solid #cfd8dc; border-radius:4px; }"
+                          " QLabel, QCheckBox, QDoubleSpinBox { font-weight:normal; }")
+        outer = QtWidgets.QVBoxLayout(box)
+        outer.setContentsMargins(6, 4, 6, 4)
+        outer.setSpacing(3)
+        cols = QtWidgets.QHBoxLayout()
+        cols.setSpacing(6)
+
+        def ghz_spin(val, dec=4, step=1.0, lo=50.0, hi=500.0):
+            w = dspin(lo, hi, float(val), dec, step)
+            w.setMinimumWidth(78)
+            return w
+
+        # 左栏：发端
+        left = QtWidgets.QVBoxLayout()
+        left.setSpacing(2)
+        head = QtWidgets.QHBoxLayout()
+        lbl_tx = QtWidgets.QLabel("发端本振 (GHz)")
+        lbl_tx.setStyleSheet("font-weight:bold;")
+        self.lo_tx_scan = QtWidgets.QCheckBox("扫描")
+        self.lo_tx_scan.setChecked(bool(c.get("lo_tx_scan", False)))
+        self.lo_tx_scan.setToolTip("不勾选：只测一个发端频率；勾选：按起点、终点、步进扫描发端，收端始终 = 发端 + 频差。")
+        head.addWidget(lbl_tx)
+        head.addStretch()
+        head.addWidget(self.lo_tx_scan)
+        left.addLayout(head)
+
+        self.lo_tx_stack = QtWidgets.QStackedWidget()
+        fixed_page = QtWidgets.QWidget()
+        fl = QtWidgets.QFormLayout(fixed_page)
+        fl.setContentsMargins(0, 0, 0, 0)
+        self.lo_tx_fixed = ghz_spin(c.get("lo_tx_fixed", 200.0))
+        self.lo_tx_fixed.setToolTip("信号源面板倍频后显示值")
+        fl.addRow("频率", self.lo_tx_fixed)
+        scan_page = QtWidgets.QWidget()
+        sl = QtWidgets.QFormLayout(scan_page)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setVerticalSpacing(2)
+        self.lo_tx_start = ghz_spin(c.get("lo_tx_start", 200.0))
+        self.lo_tx_stop = ghz_spin(c.get("lo_tx_stop", 216.0))
+        self.lo_tx_step = ghz_spin(c.get("lo_tx_step", 1.0), step=0.1, lo=0.0001, hi=100.0)
+        self.lo_tx_step.setToolTip("终点不在步进格点上时，终点也会测")
+        sl.addRow("起点", self.lo_tx_start)
+        sl.addRow("终点", self.lo_tx_stop)
+        sl.addRow("步进", self.lo_tx_step)
+        self.lo_tx_stack.addWidget(fixed_page)
+        self.lo_tx_stack.addWidget(scan_page)
+        self.lo_tx_stack.setCurrentIndex(1 if self.lo_tx_scan.isChecked() else 0)
+        left.addWidget(self.lo_tx_stack, 0, QtCore.Qt.AlignTop)
+        left.addStretch()
+
+        sep = QtWidgets.QFrame()
+        sep.setFrameShape(QtWidgets.QFrame.VLine)
+        sep.setStyleSheet("color:#cfd8dc;")
+
+        # 右栏：收端
+        right = QtWidgets.QVBoxLayout()
+        right.setSpacing(2)
+        lbl_rx = QtWidgets.QLabel("收端本振")
+        lbl_rx.setStyleSheet("font-weight:bold;")
+        right.addWidget(lbl_rx)
+        right.addWidget(QtWidgets.QLabel("频差 收端−发端 (MHz)"))
+        self.lo_offset = dspin(-100000.0, 100000.0, float(c.get("lo_offset_mhz", 160.0)), 3, 10.0)
+        self.lo_offset.setToolTip("可填负数：正值收端高于发端，负值收端低于发端。不能为 0，绝对值不小于频谱仪 Span、不大于设置页“最大频差”。")
+        right.addWidget(self.lo_offset)
+        self.lo_rx_lbl = QtWidgets.QLabel("")
+        self.lo_rx_lbl.setWordWrap(True)
+        self.lo_rx_lbl.setStyleSheet("color:#1565c0;")
+        right.addWidget(self.lo_rx_lbl)
+        self.lo_side_lbl = QtWidgets.QLabel("")
+        self.lo_side_lbl.setWordWrap(True)
+        self.lo_side_lbl.setStyleSheet("color:#546e7a; font-size:8.5pt;")
+        right.addWidget(self.lo_side_lbl)
+        right.addStretch()
+
+        cols.addLayout(left, 1)
+        cols.addWidget(sep)
+        cols.addLayout(right, 1)
+        outer.addLayout(cols)
+
+        self.lo_count_lbl = QtWidgets.QLabel("")
+        self.lo_count_lbl.setWordWrap(True)
+        outer.addWidget(self.lo_count_lbl)
+
+        self.lo_tx_scan.toggled.connect(self._on_lo_scan_toggled)
+        for w in (self.lo_tx_fixed, self.lo_tx_start, self.lo_tx_stop, self.lo_tx_step, self.lo_offset):
+            w.valueChanged.connect(self._on_lo_changed)
+        return box
 
     def _make_kpi_card(self, title, init_val="--", bg="#ffffff", fg="#1565c0"):
         box = QtWidgets.QFrame()
@@ -1174,6 +1433,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
             self.cfg.update(dlg.cfg)
             self.save_cfg()
             self._load_losses()
+            self._refresh_lo_status()
             self._refresh_inst_summary()
             self._update_limit_lines()
             self._update_estimate()
@@ -1183,11 +1443,90 @@ class LiteMainWindow(QtWidgets.QMainWindow):
                 self._append_log("连接参数已变更，请确认 RF OFF 并重新连接" if self.inst else
                                  "连接参数已变更，旧驱动已断开，请重新连接")
 
+    def _lo_blocked_reason(self):
+        if self._lo_edited:
+            return ""
+        return str(self.cfg.get("lo_cfg_invalid", "")).strip()
+
+    def _current_lo_spec(self):
+        c = self.cfg
+        return dict(
+            lo_tx_scan=self.lo_tx_scan.isChecked(),
+            lo_tx_fixed=self.lo_tx_fixed.value(),
+            lo_tx_start=self.lo_tx_start.value(),
+            lo_tx_stop=self.lo_tx_stop.value(),
+            lo_tx_step=self.lo_tx_step.value(),
+            lo_offset_mhz=self.lo_offset.value(),
+            lo_offset_max_mhz=float(c.get("lo_offset_max_mhz", DEFAULTS["lo_offset_max_mhz"])),
+            lo_fmin=float(c.get("lo_fmin", DEFAULTS["lo_fmin"])),
+            lo_fmax=float(c.get("lo_fmax", DEFAULTS["lo_fmax"])),
+            sa_span_mhz=float(c.get("sa_span_mhz", DEFAULTS["sa_span_mhz"])),
+        )
+
+    def _sync_lo_to_cfg(self):
+        self.cfg["lo_tx_scan"] = self.lo_tx_scan.isChecked()
+        self.cfg["lo_tx_fixed"] = self.lo_tx_fixed.value()
+        self.cfg["lo_tx_start"] = self.lo_tx_start.value()
+        self.cfg["lo_tx_stop"] = self.lo_tx_stop.value()
+        self.cfg["lo_tx_step"] = self.lo_tx_step.value()
+        self.cfg["lo_offset_mhz"] = self.lo_offset.value()
+
+    def _on_lo_scan_toggled(self, checked):
+        self.lo_tx_stack.setCurrentIndex(1 if checked else 0)
+        self._on_lo_changed()
+
+    def _on_lo_changed(self, *_args):
+        self._lo_edited = True
+        self._sync_lo_to_cfg()
+        self._refresh_lo_status()
+        self._refresh_inst_summary()
+        self._update_estimate()
+
+    def _refresh_lo_status(self):
+        spec = self._current_lo_spec()
+        offset_mhz = spec["lo_offset_mhz"]
+        dz = offset_mhz / 1000.0
+        if spec["lo_tx_scan"]:
+            start, stop = spec["lo_tx_start"], spec["lo_tx_stop"]
+            if start > stop:
+                self.lo_rx_lbl.setText("收端 --")
+            elif abs(start - stop) < 1e-12:
+                self.lo_rx_lbl.setText(f"收端 {_fmt_ghz(start + dz)} GHz")
+            else:
+                self.lo_rx_lbl.setText(f"收端 {_fmt_ghz(start + dz)}～{_fmt_ghz(stop + dz)} GHz")
+        else:
+            self.lo_rx_lbl.setText(f"收端 {_fmt_ghz(spec['lo_tx_fixed'] + dz)} GHz")
+
+        mode = self.cfg.get("zif_measure_mode", "SUM")
+        if mode == "SUM":
+            self.lo_side_lbl.setText("两边带功率求和（f_IF ± |Δ|）")
+        elif offset_mhz > 0:
+            self.lo_side_lbl.setText("读发端下边带（f_IF + |Δ|）")
+        elif offset_mhz < 0:
+            self.lo_side_lbl.setText("读发端上边带（f_IF + |Δ|）")
+        else:
+            self.lo_side_lbl.setText("")
+
+        blocked = self._lo_blocked_reason()
+        if blocked:
+            self.lo_count_lbl.setText(blocked)
+            self.lo_count_lbl.setStyleSheet("color:#c62828;")
+            return
+        try:
+            pairs = E.build_lo_pairs(spec)
+        except ValueError as exc:
+            self.lo_count_lbl.setText(str(exc))
+            self.lo_count_lbl.setStyleSheet("color:#c62828;")
+        else:
+            self.lo_count_lbl.setText(f"本振 {len(pairs)} 组，频差 {_fmt_offset_mhz(offset_mhz)} MHz")
+            self.lo_count_lbl.setStyleSheet("")
+
     def _sync_main_to_cfg(self):
         self.cfg["dut_id"] = self.dut_id.text().strip() or "IQ_001"
         self.cfg["auto_inc_dut"] = self.auto_inc.isChecked()
         self.cfg["dut_note"] = self.dut_note.text().strip()
         self.cfg["paths"] = [p for p, cb in self.path_cb.items() if cb.isChecked()]
+        self._sync_lo_to_cfg()
         self.cfg["opt_before_test"] = self.opt_before.isChecked()
         self.cfg["plot_zif_tones"] = self.cb_show_tones.isChecked()
         try:
@@ -1197,6 +1536,16 @@ class LiteMainWindow(QtWidgets.QMainWindow):
 
     def save_cfg(self):
         self._sync_main_to_cfg()
+        if self._lo_edited:
+            try:
+                E.build_lo_pairs(self.cfg)
+            except ValueError:
+                pass
+            else:
+                self.cfg["lo_cfg_invalid"] = ""
+                for legacy_key in ("zif_pairs", "zif_list", "zif_offset_mhz"):
+                    self.cfg.pop(legacy_key, None)
+                self._lo_edited = False
         with open(CFG_FILE, "w", encoding="utf-8") as fh:
             json.dump(self.cfg, fh, ensure_ascii=False, indent=2)
 
@@ -1208,8 +1557,16 @@ class LiteMainWindow(QtWidgets.QMainWindow):
             f"中频IF: {c['if_ip']}(×{c['if_mult']}) | 频谱仪SA: {c['sa_ip']} ({c['sa_preset']})"
         )
         lim_txt = f"合格≤{c['max_loss_limit']:g} dB" if c["enable_limit"] else "仅记录"
+        spec = self._current_lo_spec()
+        if self._lo_blocked_reason():
+            lo_txt = "本振: 待重新设置"
+        elif spec["lo_tx_scan"]:
+            lo_txt = (f"发端 {_fmt_ghz(spec['lo_tx_start'])}～{_fmt_ghz(spec['lo_tx_stop'])}"
+                      f"/{_fmt_ghz(spec['lo_tx_step'])} GHz，频差 {_fmt_offset_mhz(spec['lo_offset_mhz'])} MHz")
+        else:
+            lo_txt = f"发端 {_fmt_ghz(spec['lo_tx_fixed'])} GHz，频差 {_fmt_offset_mhz(spec['lo_offset_mhz'])} MHz"
         self.top_spec_lbl.setText(
-            f"零中频: {c['zif_list']} GHz，δ={c['zif_offset_mhz']:g} MHz，"
+            f"{lo_txt}，"
             f"{'双音功率和' if c.get('zif_measure_mode', 'SUM') == 'SUM' else '高输出单音'}  |  "
             f"IF: {c['if_expr']} GHz  |  {lim_txt}"
         )
@@ -1254,16 +1611,20 @@ class LiteMainWindow(QtWidgets.QMainWindow):
 
     def _update_estimate(self):
         try:
+            blocked = self._lo_blocked_reason()
+            if blocked:
+                raise ValueError(blocked)
             c = self.cfg
-            lo_pts = E.parse_list(c["zif_list"], dedup=True)
+            spec = self._current_lo_spec()
+            lo_pts = E.build_lo_pairs(spec)
             if_pts = E.parse_list(c["if_expr"], dedup=True)
             paths = [p for p, cb in self.path_cb.items() if cb.isChecked()]
-            tones = 2 if c.get("zif_measure_mode", "SUM") == "SUM" and abs(c["zif_offset_mhz"]) > 0 else 1
+            tones = 2 if c.get("zif_measure_mode", "SUM") == "SUM" and spec["lo_offset_mhz"] != 0 else 1
             n_swp = len(paths) * len(lo_pts) * len(if_pts) * tones
             t_swp = n_swp * (c["settle_if"] + 0.12 * max(1, c["sa_avg"])) + len(paths) * len(lo_pts) * c["settle_lo"]
             extra = ""
             if self.opt_before.isChecked():
-                cal_pts = E.parse_list(c["acal_flist"], dedup=True)
+                cal_pts = cal_tx_freqs(c, lo_pts)
                 extra = f"先优化 {len(cal_pts)} 个驱动频点 + "
             self.status.setText(
                 f"计划：{extra}{len(paths)} 通道 × {len(lo_pts)} 本振 × {len(if_pts)} 中频 = {n_swp} 测点"
@@ -1279,7 +1640,8 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         r = self.drive_tbl.rowCount()
         self.drive_tbl.insertRow(r)
         for col, val in enumerate((f, ptx, frx, prx)):
-            self.drive_tbl.setItem(r, col, QtWidgets.QTableWidgetItem(f"{float(val):g}"))
+            text = f"{float(val):.9g}" if col in (0, 2) else f"{float(val):g}"
+            self.drive_tbl.setItem(r, col, QtWidgets.QTableWidgetItem(text))
 
     def _del_drive_row(self):
         if self.capture_active:
@@ -1342,7 +1704,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         with open(fn, "w", encoding="utf-8-sig") as fh:
             fh.write("f_TX_GHz,P_TX_display_dBm,f_RX_GHz,P_RX_display_dBm\n")
             for r in self._drive_rows(check_limits=False):
-                fh.write(",".join(f"{x:g}" for x in r) + "\n")
+                fh.write(",".join(f"{x:.9g}" if i in (0, 2) else f"{x:g}" for i, x in enumerate(r)) + "\n")
         self._append_log(f"已导出驱动表：{fn}")
 
     # =================================================================== 仪器连接
@@ -1420,17 +1782,18 @@ class LiteMainWindow(QtWidgets.QMainWindow):
     # =================================================================== 核心测试执行（一键优化 + 扫频）
     def _build_engine_cfg(self, drive_rows, optimize=False):
         c = self.cfg
+        blocked = self._lo_blocked_reason()
+        if blocked:
+            raise ValueError(blocked)
         paths = [p for p, cb in self.path_cb.items() if cb.isChecked()]
         if not paths:
             raise ValueError("请至少勾选一个测试通道（如 I-I）")
-        lo_pts = E.parse_list(c["zif_list"], dedup=True)
+        pairs = E.build_lo_pairs(c)
         if_pts = E.parse_list(c["if_expr"], dedup=True)
-        if not lo_pts or not if_pts:
-            raise ValueError("本振或中频频点列表为空，请检查参数设置")
+        if not if_pts:
+            raise ValueError("中频频点列表为空，请检查参数设置")
         if any(not np.isfinite(f) or f <= 0 for f in if_pts):
             raise ValueError("中频扫描频率必须为大于 0 的有限数值")
-        if any(not np.isfinite(f) or not c["lo_fmin"] <= f <= c["lo_fmax"] for f in lo_pts):
-            raise ValueError("本振扫描频率存在非有限值或超出配置范围")
         endpoints = [(c[f"{role}_ip"].strip(), int(c[f"{role}_port"])) for role in ("tx", "rx", "if", "sa")]
         if len(set(endpoints)) != len(endpoints):
             raise ValueError("TX、RX、IF 和频谱仪不能使用重复的 IP:端口")
@@ -1441,7 +1804,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         ecfg = dict(
             use_queue=False, queue_tasks=[],
             do_zif=True, do_het=False, do_lo_sweep=False,
-            zif_list=lo_pts, zif_offset_ghz=c["zif_offset_mhz"] / 1e3,
+            zif_pairs=pairs, zif_list=[a for a, _b in pairs], zif_offset_ghz=float(c["lo_offset_mhz"]) / 1e3,
             zif_measure_mode=c.get("zif_measure_mode", "SUM"),
             measure_2xlo_leakage=bool(c.get("measure_2xlo_leakage", False)),
             het_pairs=[], min_delta=0.0,
@@ -1460,7 +1823,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         planner = E.TestEngine(None, None, None, None, log=lambda _text: None)
         planner.validate_plan(ecfg)
         if optimize:
-            planner.validate_calibration(ecfg, E.parse_list(c["acal_flist"]), c["acal_fif"], self._cal_cc())
+            planner.validate_calibration(ecfg, cal_tx_freqs(c, pairs), c["acal_fif"], self._cal_cc())
             target = c["acal_target"]
             limits = [c[f"{role}_pmax"] for role in ("tx", "rx") if target in ("BOTH", role.upper() + "_ONLY")]
             if c["acal_phi"] > min(limits):
@@ -1513,7 +1876,13 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         self.worker = threading.Thread(target=target, daemon=True)
         self.worker.start()
 
-    def _save_run_snapshot(self):
+    def _cfg_snapshot(self, pairs=None):
+        snap = dict(self.cfg)
+        if pairs is not None:
+            snap["zif_pairs"] = [[round(float(a), 9), round(float(b), 9)] for a, b in pairs]
+        return snap
+
+    def _save_run_snapshot(self, pairs=None):
         instruments = []
         for device in self.inst[:4]:
             instruments.append(dict(role=getattr(device, "name", "SA"), idn=device.idn,
@@ -1521,7 +1890,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
                                     multiplier=getattr(device, "mult_expected", None),
                                     p_max=getattr(device, "p_max", None),
                                     power_offset=getattr(device, "pow_offset", None)))
-        snapshot = dict(configuration=self.cfg, instruments=instruments,
+        snapshot = dict(configuration=self._cfg_snapshot(pairs), instruments=instruments,
                         acquisition_mode="SIMULATION" if self.cfg["simulate"] else "HARDWARE",
                         loss_in=dict(f_GHz=self.loss_in.f.tolist(), loss_dB=self.loss_in.v.tolist()),
                         loss_out=dict(f_GHz=self.loss_out.f.tolist(), loss_dB=self.loss_out.v.tolist()))
@@ -1533,7 +1902,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         with open(os.path.join(out_dir, "drive_table_before.csv"), "w", encoding="utf-8-sig") as fh:
             fh.write("f_TX_GHz,P_TX_display_dBm,f_RX_GHz,P_RX_display_dBm\n")
             for r in old:
-                fh.write(",".join(f"{x:g}" for x in r) + "\n")
+                fh.write(",".join(f"{x:.9g}" if i in (0, 2) else f"{x:g}" for i, x in enumerate(r)) + "\n")
         self.cal_plot.clear()
         if self.cal_plot.plotItem.legend:
             self.cal_plot.plotItem.legend.clear()
@@ -1557,11 +1926,11 @@ class LiteMainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "线损配置有误", "\n".join(self.loss_load_warnings))
             return
         try:
-            cal_f_list = E.parse_list(self.cfg["acal_flist"], dedup=True)
-            if not cal_f_list:
-                raise ValueError("驱动优化频点为空")
             rows = self._drive_rows(check_limits=False)
             ecfg = self._build_engine_cfg(rows, optimize=True)
+            cal_f_list = cal_tx_freqs(self.cfg, ecfg["zif_pairs"])
+            if not cal_f_list:
+                raise ValueError("驱动优化频点为空")
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "参数错误", str(e))
             return
@@ -1573,7 +1942,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         self.out_dir = create_result_dir(self.cfg["out_root"], f"{dut}_DriveOpt")
         self._prepare_cal_ui(cal_f_list, self.out_dir)
         self.run_cfg = dict(self.cfg)
-        self._save_run_snapshot()
+        self._save_run_snapshot(ecfg["zif_pairs"])
         self.right.setCurrentIndex(1)
         self._append_log(f"===== [{dut}] 开始单独优化 LO 驱动功率 ({len(cal_f_list)} 个频点) =====")
         cc = self._cal_cc()
@@ -1604,7 +1973,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
             if not rows and not do_opt:
                 raise ValueError("驱动功率表为空，请勾选【测试前先自动优化 LO 驱动功率】或先导入驱动表")
             ecfg = self._build_engine_cfg(rows, optimize=do_opt)
-            cal_f_list = E.parse_list(self.cfg["acal_flist"], dedup=True) if do_opt else []
+            cal_f_list = cal_tx_freqs(self.cfg, ecfg["zif_pairs"]) if do_opt else []
             if do_opt and not cal_f_list:
                 raise ValueError("驱动优化频点为空")
         except Exception as e:
@@ -1620,14 +1989,14 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         dut_safe = sanitize_filename(dut_raw)
         self.out_dir = create_result_dir(self.cfg["out_root"], dut_safe)
         with open(os.path.join(self.out_dir, "config.json"), "w", encoding="utf-8") as fh:
-            json.dump(self.cfg, fh, ensure_ascii=False, indent=2)
+            json.dump(self._cfg_snapshot(ecfg["zif_pairs"]), fh, ensure_ascii=False, indent=2)
 
         self._clear_plots()
         self.current_run_rows = []
         self.expected_keys = self.engine.expected_keys(ecfg)
         self.expected_points = len(self.expected_keys)
         self.run_cfg = dict(self.cfg)
-        self._save_run_snapshot()
+        self._save_run_snapshot(ecfg["zif_pairs"])
         self.kpi_dut.setText(dut_raw)
         self.kpi_min.setText("-- dB")
         self.kpi_avg.setText("-- dB")
@@ -1678,12 +2047,12 @@ class LiteMainWindow(QtWidgets.QMainWindow):
                         self.engine.all_rf_off()
                     return "STOPPED"
                 # 合并优化后的驱动功率到本次扫频使用的新 DriveTable
-                merged = {round(r[0], 6): list(r) for r in rows}
-                for f_k, (ptx, prx, frx) in cal_res.items():
-                    merged[round(f_k, 6)] = [f_k, round(ptx, 2), frx, round(prx, 2)]
-                if not merged:
+                new_rows = [(f_k, round(ptx, 2), frx, round(prx, 2))
+                            for f_k, (ptx, prx, frx) in cal_res.items()]
+                merged = E.merge_drive_rows(rows, new_rows, cc["target"])
+                if not new_rows or not merged:
                     raise RuntimeError("驱动优化未获得有效频点，请检查连线和信号强度")
-                ecfg = dict(ecfg, drive=E.DriveTable(list(merged.values())))
+                ecfg = dict(ecfg, drive=E.DriveTable(merged))
 
             self.br.phase.emit("sweep")
             if do_opt and ecfg["prompt_path"]:
@@ -1819,7 +2188,14 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         path = row.get("path", "I-I")
         if path not in self.plots:
             return
-        f_tx = float(row["f_tx_GHz"])
+        f_tx = round(float(row["f_tx_GHz"]), 9)
+        raw_rx = row.get("f_rx_GHz", "")
+        try:
+            f_rx = round(float(raw_rx), 9) if raw_rx not in ("", None) else None
+            if f_rx is not None and not np.isfinite(f_rx):
+                f_rx = None
+        except (TypeError, ValueError):
+            f_rx = None
         x = float(row["f_if_GHz"])
         if invalid:
             marker_y = loss if loss is not None and np.isfinite(loss) else float(self.cfg.get("max_loss_limit", 35.0))
@@ -1828,9 +2204,10 @@ class LiteMainWindow(QtWidgets.QMainWindow):
             loss = float("nan")
         elif loss is None or not np.isfinite(loss):
             return
-        key = (path, f_tx, sb)
+        key = (path, f_tx, sb) if f_rx is None else (path, f_tx, f_rx, sb)
         if key not in self.curves:
-            name = f"{f_tx:g} GHz" + ("" if sb in ("ZIF", "ZIF_SUM") else f" {sb[4:]}")
+            freq_txt = f"{_fmt_ghz(f_tx)} GHz" if f_rx is None else f"{_fmt_ghz(f_tx)}/{_fmt_ghz(f_rx)} GHz"
+            name = freq_txt + ("" if sb in ("ZIF", "ZIF_SUM") else f" {sb[4:]}")
             n = sum(1 for k in self.curves if k[0] == path)
             color = pg.intColor(n, hues=9, values=1, maxValue=210)
             style = QtCore.Qt.SolidLine if sb in ("ZIF", "ZIF_SUM") else QtCore.Qt.DotLine
@@ -1888,16 +2265,14 @@ class LiteMainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(float, float, float, float)
     def _on_cal_result(self, f, ptx, frx, prx):
-        rows = {}
-        if self.drive_tbl.rowCount():
-            for r in self._drive_rows(check_limits=False):
-                rows[round(r[0], 6)] = r
-        rows[round(f, 6)] = [f, round(ptx, 2), frx, round(prx, 2)]
+        old_rows = self._drive_rows(check_limits=False) if self.drive_tbl.rowCount() else []
+        target = getattr(self, "run_cfg", self.cfg).get("acal_target", "BOTH")
+        merged = E.merge_drive_rows(old_rows, [(f, round(ptx, 2), frx, round(prx, 2))], target)
         self.drive_tbl.setRowCount(0)
-        for k in sorted(rows):
-            self._add_drive_row(*rows[k])
+        for row in merged:
+            self._add_drive_row(*row)
         self._refresh_drive_summary()
-        self._append_log(f"驱动表更新：{f:g} GHz → TX {ptx:.2f} dBm / RX {prx:.2f} dBm")
+        self._append_log(f"驱动表更新：{_fmt_ghz(f)} GHz → TX {ptx:.2f} dBm / RX {prx:.2f} dBm")
 
     @QtCore.Slot(str, object)
     def _on_done(self, kind, outcome):
@@ -1934,7 +2309,7 @@ class LiteMainWindow(QtWidgets.QMainWindow):
                    avg_loss_dB=round(float(np.mean(losses)), 2) if losses else "",
                    max_loss_dB=round(max(losses), 2) if losses else "",
                    verdict=stats["verdict"], acquisition_mode="SIMULATION" if self.run_cfg["simulate"] else "HARDWARE",
-                   measurement_method=("同频单音背靠背" if not self.run_cfg["zif_offset_mhz"] else
+                   measurement_method=("同频单音背靠背" if not float(self.run_cfg.get("lo_offset_mhz", 0.0)) else
                                        "高输出单音背靠背" if self.run_cfg.get("zif_measure_mode", "SUM") == "HIGH" else "双音功率和背靠背"),
                    planned_points=stats["planned"], valid_points=stats["valid"],
                    abnormal_points=stats["abnormal"] + stats["missing"] + stats["duplicate"] + stats["extra"],
@@ -2065,6 +2440,8 @@ class LiteMainWindow(QtWidgets.QMainWindow):
         controls += [getattr(self, name, None) for name in ("btn_load_results", "btn_clear_plots", "drive_tbl")]
         controls += getattr(self, "drive_edit_buttons", [])
         controls += list(self.path_cb.values()) + [self.dut_id, self.dut_note, self.opt_before, self.auto_inc]
+        controls += [self.lo_tx_scan, self.lo_tx_fixed, self.lo_tx_start,
+                     self.lo_tx_stop, self.lo_tx_step, self.lo_offset]
         for control in controls:
             if control is not None:
                 control.setEnabled(not on)
