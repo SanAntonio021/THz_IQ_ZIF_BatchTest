@@ -1,7 +1,9 @@
 # Build & release artifacts
 *.exe
+*.zip
 *.spec
 build/
+build_*/
 dist/
 release/
 
@@ -9,6 +11,7 @@ release/
 Results/
 iq_b2b_lite_config.json
 iq_b2b_config.json
+mixer_bench_config.json
 
 # Python caches & virtual environments
 __pycache__/
